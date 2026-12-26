@@ -30,8 +30,6 @@ func TestStarCollectionVisibilityScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix := "ut_star_" + hex.EncodeToString(bytes) + "_"
-	// Following.User 的关系定义会在 user 表上建指向 following(follow_id) 的外键,
-	// 而 follow_id 非唯一键, 测试建表时禁用外键约束(生产库亦不依赖该约束)
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
 		NamingStrategy:                           schema.NamingStrategy{TablePrefix: prefix, SingularTable: true},
 		DisableForeignKeyConstraintWhenMigrating: true,

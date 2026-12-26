@@ -76,7 +76,7 @@ func TestPostStarListVisibilityMatrix(t *testing.T) {
 		}
 	}
 	// follower 关注 author (following 表行: user_id=关注者 follow_id=被关注者, 与 Ds.IsFollow 口径一致)
-	if err = db.Omit("User").Create(&Following{Model: &Model{ID: 1}, UserId: follower, FollowId: author}).Error; err != nil {
+	if err = db.Create(&Following{Model: &Model{ID: 1}, UserId: follower, FollowId: author}).Error; err != nil {
 		t.Fatalf("create following: %v", err)
 	}
 
