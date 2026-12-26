@@ -205,6 +205,11 @@ func (s *Views) GetTweetBy(id int64) (*ms.PostFormated, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.FormatTweet(post)
+}
+
+// FormatTweet assembles the same post row the caller checked for visibility.
+func (s *Views) FormatTweet(post *ms.Post) (*ms.PostFormated, error) {
 	postContents, err := s.store.GetPostContentsByIDs([]int64{post.ID})
 	if err != nil {
 		return nil, err

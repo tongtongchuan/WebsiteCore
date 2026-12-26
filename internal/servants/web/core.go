@@ -87,72 +87,92 @@ func (s *coreSrv) GetUserInfo(req *web.UserInfoReq) (*web.UserInfoResp, error) {
 	return resp, nil
 }
 
-func (s *coreSrv) GetMessages(req *web.GetMessagesReq) (res *web.GetMessagesResp, _ error) {
-	limit, offset := req.PageSize, (req.Page-1)*req.PageSize
-	// 尝试直接从缓存中获取数据
-	key, ok := "", false
-	// Any other style may include private text. Recheck both users' current
-	// roles on every request, including the catch-all and unread views.
-	cacheable := req.Style == cs.StyleMsgSystem || req.Style == cs.StyleMsgRequesting
-	if cacheable {
-		if res, key, ok = s.messagesFromCache(req, limit, offset); ok {
-			return
-		}
+func (s *coreSrv) GetMessages(req *web.GetMessagesReq) (*web.GetMessagesResp, error) {
+	viewer := req.User
+	if viewer == nil || viewer.Model == nil || viewer.ID <= 0 {
+		return nil, xerror.UnauthorizedAuthNotExist
 	}
-	messages, totalRows, err := s.Ds.GetMessages(req.Uid, req.Style, limit, offset)
+	limit, offset := req.PageSize, (req.Page-1)*req.PageSize
+	// Only contact requests are independent of current post and chat access.
+	// Rendered notifications can outlive moderation, visibility or follow changes.
+	contactRequests := req.Style == cs.StyleMsgRequesting
+	var key string
+	if contactRequests {
+		cached, cacheKey, ok := s.messagesFromCache(req, limit, offset)
+		if ok {
+			return cached, nil
+		}
+		key = cacheKey
+	}
+	messages, totalRows, err := s.Ds.GetMessages(viewer.ID, req.Style, limit, offset)
 	if err != nil {
-		logrus.Errorf("Ds.GetMessages err[1]: %s", err)
+		logrus.Errorf("Ds.GetMessages err: %s", err)
 		return nil, web.ErrGetMessagesFailed
 	}
 	for _, mf := range messages {
-		// TODO: 优化处理这里的user获取逻辑以及错误处理
 		if mf.SenderUserID > 0 {
 			if user, err := s.Ds.GetUserByID(mf.SenderUserID); err == nil {
 				mf.SenderUser = user.Format()
 			}
 		}
-		if mf.Type == ms.MsgTypeWhisper && mf.ReceiverUserID != req.Uid {
+		if mf.Type == ms.MsgTypeWhisper && mf.ReceiverUserID != viewer.ID {
 			if user, err := s.Ds.GetUserByID(mf.ReceiverUserID); err == nil {
 				mf.ReceiverUser = user.Format()
 			}
 		}
-		if mf.PostID > 0 {
-			post, err := s.GetTweetBy(mf.PostID)
-			if err == nil {
-				mf.Post = post
-				if mf.CommentID > 0 {
-					comment, err := s.Ds.GetCommentByID(mf.CommentID)
-					if err == nil {
-						mf.Comment = comment
-						if mf.ReplyID > 0 {
-							reply, err := s.Ds.GetCommentReplyByID(mf.ReplyID)
-							if err == nil {
-								mf.Reply = reply
-							}
-						}
-					}
-				}
-			}
+		mf.Post, mf.Comment, mf.Reply = nil, nil, nil
+		if mf.PostID > 0 && !contactRequests {
+			s.prepareMessageContent(viewer, mf)
 		}
 	}
-	if err != nil {
-		logrus.Errorf("Ds.GetMessages err[2]: %s", err)
-		return nil, web.ErrGetMessagesFailed
-	}
-	if err = s.PrepareMessages(req.Uid, messages); err != nil {
-		logrus.Errorf("get messages err[3]: %s", err)
+	if err = s.PrepareMessages(viewer.ID, messages); err != nil {
+		logrus.Errorf("prepare messages err: %s", err)
 		return nil, web.ErrGetMessagesFailed
 	}
 	resp := joint.PageRespFrom(messages, req.Page, req.PageSize, totalRows)
-	// 缓存处理
-	if cacheable {
+	if key != "" {
 		base.OnCacheRespEvent(s.wc, key, resp, s.messagesExpire)
 	}
-	return &web.GetMessagesResp{
-		CachePageResp: joint.CachePageResp{
-			Data: resp,
-		},
-	}, nil
+	return &web.GetMessagesResp{CachePageResp: joint.CachePageResp{Data: resp}}, nil
+}
+
+// Keep the notification even if a referenced object is missing or inaccessible.
+// Each child must belong to the visible parent before it can be included.
+func (s *coreSrv) prepareMessageContent(viewer *ms.User, msg *ms.MessageFormated) {
+	post, err := s.Ds.GetPostByID(msg.PostID)
+	if err != nil || post == nil || !matchesMessageTarget(post.Model, msg.PostID) || !s.CanViewTweet(viewer, post) {
+		return
+	}
+	msg.Post, err = s.FormatTweet(post)
+	if err != nil || msg.CommentID <= 0 {
+		return
+	}
+
+	comment, err := s.Ds.GetCommentByID(msg.CommentID)
+	if err != nil || comment == nil || !matchesMessageTarget(comment.Model, msg.CommentID) ||
+		comment.PostID != post.ID || !canViewMessageComment(viewer, comment.UserID, comment.AuditStatus) {
+		return
+	}
+	msg.Comment = comment.Format()
+	if msg.ReplyID <= 0 {
+		return
+	}
+
+	reply, err := s.Ds.GetCommentReplyByID(msg.ReplyID)
+	if err != nil || reply == nil || !matchesMessageTarget(reply.Model, msg.ReplyID) ||
+		reply.CommentID != comment.ID || !canViewMessageComment(viewer, reply.UserID, reply.AuditStatus) {
+		return
+	}
+	msg.Reply = reply.Format()
+}
+
+func matchesMessageTarget(row *ms.Model, id int64) bool {
+	return row != nil && row.ID == id && row.IsDel == 0
+}
+
+// Match the comment and reply audit scope in TweetComments.
+func canViewMessageComment(viewer *ms.User, authorID int64, status ms.PostAuditT) bool {
+	return status == ms.PostAuditApproved || viewer.ID == authorID || viewer.HasPermission("audit.view_all")
 }
 
 func (s *coreSrv) ReadMessage(req *web.ReadMessageReq) error {
@@ -356,7 +376,7 @@ func (s *coreSrv) TweetStarStatus(req *web.TweetStarStatusReq) (*web.TweetStarSt
 }
 
 func (s *coreSrv) messagesFromCache(req *web.GetMessagesReq, limit int, offset int) (res *web.GetMessagesResp, key string, ok bool) {
-	key = fmt.Sprintf("%s%d:%s:%d:%d", s.prefixMessages, req.Uid, req.Style, limit, offset)
+	key = fmt.Sprintf("%s%d:%s:%d:%d", s.prefixMessages, req.User.ID, req.Style, limit, offset)
 	key, data := cache.GetAvatarSnapshot(s.wc, key)
 	if len(data) != 0 {
 		ok, res = true, &web.GetMessagesResp{
