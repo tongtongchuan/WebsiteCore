@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,109 @@ func TestColumnSubmissionLimits(t *testing.T) {
 				t.Fatalf("valid=%v err=%v", test.valid, err)
 			}
 		})
+	}
+}
+
+func TestColumnReadQueryCounts(t *testing.T) {
+	conn, db := newReviewTestDatabase(t)
+	// Author 1 owns the first 100 articles. The remaining 900 have distinct authors.
+	execReviewTestSQL(t, conn, `
+		INSERT INTO p_user (id, username) SELECT n, 'author_' || n FROM generate_series(1, 901) n;
+		UPDATE p_user SET email = 'owner@example.test', phone = '1111111111' WHERE id = 1;
+		UPDATE p_user SET is_del = 1 WHERE id = 3;
+		INSERT INTO p_user_identity_group (user_id, group_id)
+		SELECT 2, id FROM p_identity_group WHERE key = 'reviewer';
+		INSERT INTO p_column (id, user_id, kind, published_on, title, body, attachments, submission_id)
+		SELECT n, greatest(1, n - 99), 'article', 1, 'Article ' || n, 'full body', '[{"content":"file"}]', n + 10000
+		FROM generate_series(1, 1000) n;
+		INSERT INTO p_column_submission (id, column_id, user_id, title, body)
+		SELECT submission_id, id, user_id, 'Submission ' || id, 'draft' FROM p_column;
+		INSERT INTO p_column (id, user_id, kind, published_on) VALUES (2000, 1, 'collection', 1);
+		INSERT INTO p_column_entry (collection_id, article_id, position)
+		SELECT 2000, n, 1000 - n FROM generate_series(1, 1000) n;`)
+
+	var queries int
+	trace := queryTrace{Interface: db.Logger, trace: func(query string, _ int64) {
+		queries++
+		fields, from, _ := strings.Cut(query, " FROM ")
+		if strings.Contains(from, `"p_column"`) && (strings.HasSuffix(fields, "*") ||
+			strings.Contains(fields, `"body"`) || strings.Contains(fields, `"attachments"`)) {
+			t.Errorf("column summary fetched full content: %s", fields)
+		}
+	}}
+	s := &columnSrv{db: db.Session(&gorm.Session{Logger: trace})}
+	owner := &ms.User{Model: &ms.Model{ID: 1}, Status: ms.UserStatusNormal}
+	manager := &ms.User{Model: &ms.Model{ID: 2}, Status: ms.UserStatusNormal, Permissions: []string{authz.ContentManage}}
+
+	t.Run("entries", func(t *testing.T) {
+		queries = 0
+		rows, err := s.ColumnEntries(nil, 2000, false)
+		requireReviewTest(t, err)
+		t.Logf("%d entries in %d queries", len(rows), queries)
+		if len(rows) != 1000 || queries > 4 {
+			t.Fatalf("got %d entries in %d queries, want 1000 in at most 4", len(rows), queries)
+		}
+		for i, row := range rows {
+			if row.ID != int64(1000-i) || row.Body != "" || row.Attachments != nil || row.Submission != nil {
+				t.Fatalf("unexpected entry at position %d: %+v", i, row)
+			}
+			authorID := row.UserID
+			if authorID == 3 {
+				authorID = ms.GhostUserFormated.ID
+			}
+			if row.User == nil || row.User.ID != authorID {
+				t.Fatalf("unexpected author for entry %d: %+v", row.ID, row.User)
+			}
+			if authorID == 1 && !slices.Contains(row.User.Roles, "member") || authorID == 2 && !slices.Contains(row.User.Roles, "reviewer") {
+				t.Fatalf("unexpected roles for author %d: %v", authorID, row.User.Roles)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		actor      *ms.User
+		query      core.ColumnQuery
+		wantTotal  int64
+		maxQueries int
+	}{
+		{"public", nil, core.ColumnQuery{Kind: ms.ColumnArticle, Limit: 100}, 1000, 4},
+		{"mine", owner, core.ColumnQuery{Kind: ms.ColumnArticle, Mine: true, Limit: 100}, 100, 5},
+		{"manage", manager, core.ColumnQuery{Kind: ms.ColumnArticle, Manage: true, Limit: 100}, 1000, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queries = 0
+			rows, total, err := s.ListColumns(tc.actor, tc.query)
+			requireReviewTest(t, err)
+			t.Logf("%d rows in %d queries", len(rows), queries)
+			if total != tc.wantTotal || len(rows) != 100 || queries > tc.maxQueries {
+				t.Fatalf("got %d/%d rows in %d queries, want 100/%d in at most %d", len(rows), total, queries, tc.wantTotal, tc.maxQueries)
+			}
+			for i, row := range rows {
+				if row.ID != tc.wantTotal-int64(i) || row.User == nil || row.User.ID != row.UserID || row.Body != "" || row.Attachments != nil {
+					t.Fatalf("unexpected list row at %d: %+v", i, row)
+				}
+				if tc.actor == nil {
+					if row.Submission != nil {
+						t.Fatal("public list exposed a submission")
+					}
+				} else if row.Submission == nil || row.Submission.ID != row.SubmissionID || row.Submission.ColumnID != row.ID || row.Submission.Body != "draft" {
+					t.Fatalf("wrong submission for column %d: %+v", row.ID, row.Submission)
+				}
+			}
+		})
+	}
+
+	// The database does not enforce the collection size limit on direct inserts.
+	execReviewTestSQL(t, conn, `
+		INSERT INTO p_column (id, user_id, kind, published_on) VALUES (1001, 1, 'article', 1);
+		INSERT INTO p_column_entry (collection_id, article_id, position) VALUES (2000, 1001, 1000);`)
+	for _, editing := range []bool{false, true} {
+		rows, err := s.ColumnEntries(owner, 2000, editing)
+		requireReviewTest(t, err)
+		if len(rows) != 1000 || rows[999].ID != 1 {
+			t.Fatalf("editing=%v: wanted the first 1000 entries in order, got %d rows", editing, len(rows))
+		}
 	}
 }
 

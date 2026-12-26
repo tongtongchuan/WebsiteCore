@@ -2,6 +2,8 @@ package jinzhu
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,6 +17,9 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// The collection editor reads and replaces the complete ordered list.
+const maxColumnEntries = 1000
 
 type columnSrv struct {
 	db    *gorm.DB
@@ -113,7 +118,6 @@ func (s *columnSrv) ListColumns(actor *ms.User, q core.ColumnQuery) ([]*ms.Colum
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	rows := []*ms.Column{}
 	order := "published_on DESC, id DESC"
 	if q.Mine || q.Manage {
 		order = "id DESC"
@@ -121,25 +125,72 @@ func (s *columnSrv) ListColumns(actor *ms.User, q core.ColumnQuery) ([]*ms.Colum
 	if q.Returned {
 		order = "admin_deleted_on DESC, id DESC"
 	}
-	if err := db.Order(order).Offset(q.Offset).Limit(q.Limit).Find(&rows).Error; err != nil {
+	rows, err := s.columnSummaries(db.Order(order).Offset(q.Offset).Limit(q.Limit))
+	if err != nil {
 		return nil, 0, err
 	}
-	for _, row := range rows {
-		row.User = columnUser(s.db, row.UserID)
-		if q.Mine || q.Manage {
-			var submission ms.ColumnSubmission
-			if row.SubmissionID > 0 && s.db.First(&submission, row.SubmissionID).Error == nil {
-				row.Submission = &submission
-				if q.Returned {
-					row.Title, row.Summary = submission.Title, submission.Summary
-				}
-			}
+	if q.Mine || q.Manage {
+		if err := s.loadColumnSubmissions(rows, q.Returned); err != nil {
+			return nil, 0, err
 		}
-		row.Body, row.Attachments = "", nil
-		// 对象键在读取时展开 (#227); 列表页只带封面, 附件已清空
-		dbr.FormatColumn(row)
 	}
 	return rows, total, nil
+}
+
+func (s *columnSrv) columnSummaries(query *gorm.DB) ([]*ms.Column, error) {
+	rows := []*ms.Column{}
+	if err := query.Omit("body", "attachments").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return rows, nil
+	}
+	authors := make(map[int64]*ms.UserFormated)
+	for _, row := range rows {
+		authors[row.UserID] = ms.GhostUserFormated
+	}
+	// Contact and OAuth fields determine automatic identity group membership.
+	accounts := s.db.Select("id", "username", "nickname", "avatar", "github_avatar_id",
+		"status", "is_del", "is_operator", "email", "phone", "oauth_signup")
+	users, err := getUsersByIDs(accounts, slices.Collect(maps.Keys(authors)))
+	if err != nil {
+		return nil, err
+	}
+	for _, user := range users {
+		authors[user.ID] = user.Format()
+	}
+	for _, row := range rows {
+		row.User = authors[row.UserID]
+		dbr.FormatColumn(row)
+	}
+	return rows, nil
+}
+
+func (s *columnSrv) loadColumnSubmissions(rows []*ms.Column, returned bool) error {
+	bySubmission := make(map[int64]*ms.Column, len(rows))
+	for _, row := range rows {
+		if row.SubmissionID > 0 {
+			bySubmission[row.SubmissionID] = row
+		}
+	}
+	if len(bySubmission) == 0 {
+		return nil
+	}
+	var submissions []*ms.ColumnSubmission
+	if err := s.db.Where("id IN ?", slices.Collect(maps.Keys(bySubmission))).Find(&submissions).Error; err != nil {
+		return err
+	}
+	for _, submission := range submissions {
+		row := bySubmission[submission.ID]
+		if row.ID != submission.ColumnID {
+			continue
+		}
+		row.Submission = dbr.FormatColumnSubmission(submission)
+		if returned {
+			row.Title, row.Summary = submission.Title, submission.Summary
+		}
+	}
+	return nil
 }
 
 func columnKeyword(db *gorm.DB, keyword, kind string) *gorm.DB {
@@ -461,7 +512,7 @@ func cancelColumnCommentsTx(tx *gorm.DB, id int64) error {
 }
 
 func (s *columnSrv) ColumnEntries(actor *ms.User, id int64, editing bool) ([]*ms.Column, error) {
-	collection, err := loadColumn(s.db, id)
+	collection, err := loadColumn(s.db.Select("id", "user_id", "kind", "published_on", "blocked", "is_del"), id)
 	if err != nil {
 		return nil, err
 	}
@@ -475,26 +526,16 @@ func (s *columnSrv) ColumnEntries(actor *ms.User, id int64, editing bool) ([]*ms
 	} else if !columnPublic(collection) {
 		return nil, gorm.ErrRecordNotFound
 	}
-	var entries []ms.ColumnEntry
-	if err := s.db.Where("collection_id=?", id).Order("position ASC").Find(&entries).Error; err != nil {
-		return nil, err
-	}
-	rows := []*ms.Column{}
-	for _, entry := range entries {
-		row, err := loadColumn(s.db, entry.ArticleID)
-		if err != nil || !columnPublic(row) {
-			continue
-		}
-		row.Body, row.Attachments = "", nil
-		row.User = columnUser(s.db, row.UserID)
-		dbr.FormatColumn(row)
-		rows = append(rows, row)
-	}
-	return rows, nil
+	// Bound the membership scan before looking up articles, even for oversized collections.
+	entries := s.db.Model(&ms.ColumnEntry{}).Select("article_id", "position").
+		Where("collection_id = ?", id).Order("position, article_id").Limit(maxColumnEntries)
+	return s.columnSummaries(publicColumns(s.db).
+		Joins("JOIN (?) AS entry ON entry.article_id = id", entries).
+		Where("kind = ?", ms.ColumnArticle).Order("entry.position, entry.article_id"))
 }
 
 func (s *columnSrv) SetColumnEntries(actor *ms.User, id int64, articles []int64) error {
-	if len(articles) > 1000 {
+	if len(articles) > maxColumnEntries {
 		return authz.ErrInvalid
 	}
 	return columnTransaction(s.db, func(tx *gorm.DB) error {
